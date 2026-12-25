@@ -134,7 +134,7 @@ do not configure. It can be left out if every role has an entry.
   `temperature`, `reasoning_effort` and `api` (`chat` or `responses`). Anything you
   leave unset is omitted from requests, so the provider's defaults apply. If you set
   both token limits, `context_window` must be larger than `max_output_tokens`.
-  `context_window` is local information used by [context compaction](guides/context-compaction.md);
+  `context_window` is local information used by [context compaction](guides/context-compaction.md) and to size completion assessments;
   it is never sent to the provider.
 - Set `stream = true` on a model entry if your gateway times out while waiting for
   long chat responses. The agent assembles the complete response before processing

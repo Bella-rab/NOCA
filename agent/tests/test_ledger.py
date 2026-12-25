@@ -12,7 +12,8 @@ from pydantic_ai.messages import ModelResponse, ToolCallPart, UserPromptPart
 
 from noca_agent.clients import ServiceClients
 from noca_agent.executor import ExecutionResult, Observation, StepOutput
-from noca_agent.ledger import BRIEF, EVIDENCE, dependencies, ledger, record, step_details
+from noca_agent.ledger import (BRIEF, EVIDENCE, MAX_COMPACT_LEVEL, compact_ledger, dependencies,
+                               ledger, record, step_details)
 from noca_agent.planner import Plan
 from noca_agent.store import decode_result, encode_result
 import test_orchestrator
@@ -101,6 +102,48 @@ class LedgerUnitTests(unittest.TestCase):
         for args in (("missing",), ("a", "a-o9"), ("a", None, 10**9)):
             with self.assertRaises(ModelRetry):
                 step_details(prior, *args)
+
+    def test_compact_ledger_shortens_progressively_and_keeps_citable_ids(self):
+        r = result("a", observations=6, evidence=(0, 5), size=6000)
+        full = [record(r, None, "full")]
+        original = json.dumps(full)
+        self.assertIs(compact_ledger(full, 0), full)
+        self.assertEqual(json.dumps(full), original)
+
+        levels = [compact_ledger(full, level) for level in range(1, MAX_COMPACT_LEVEL + 1)]
+        sizes = [len(json.dumps(entry)) for entry in levels]
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        for entries in levels:
+            self.assertEqual([o["id"] for o in entries[0]["observations"]],
+                             [f"a-o{i}" for i in range(6)])
+            self.assertNotIn("omitted_observations", entries[0])
+            self.assertEqual(entries[0]["output"], full[0]["output"])
+        # Level 1 keeps cited evidence intact and shortens everything else.
+        self.assertEqual(levels[0][0]["observations"][0], full[0]["observations"][0])
+        self.assertLess(len(levels[0][0]["observations"][1]["result"]), BRIEF + 60)
+        # Level 2/3 bound every payload; level 4 keeps only the ID and tool of uncited observations.
+        for obs in levels[1][0]["observations"]:
+            self.assertLessEqual(len(obs["result"]), EVIDENCE + 60)
+        for obs in levels[2][0]["observations"]:
+            self.assertLessEqual(len(obs["result"]), BRIEF + 60)
+        self.assertLessEqual(len(levels[3][0]["observations"][0]["result"]), BRIEF + 60)
+        self.assertEqual(levels[3][0]["observations"][1], {"id": "a-o1", "tool": "terminal"})
+        self.assertEqual(json.dumps(full), original)
+
+    def test_compact_ledger_keeps_short_values_in_their_original_shape(self):
+        r = result("a", observations=2, size=10)
+        full = [record(r, None, "full")]
+        for level in range(1, MAX_COMPACT_LEVEL):
+            with self.subTest(level=level):
+                self.assertEqual(compact_ledger(full, level), full)
+        # The final level keeps every observation ID and drops uncited payloads entirely.
+        self.assertEqual(compact_ledger(full, MAX_COMPACT_LEVEL)[0]["observations"],
+                         [full[0]["observations"][0],
+                          {"id": "a-o1", "tool": "terminal"}])
+
+    def test_compact_ledger_is_noop_for_non_ledger_entries(self):
+        entries = [{"step_id": "x"}, {"step_id": "y", "observations": ["raw"]}]
+        self.assertEqual(compact_ledger(entries, 3), entries)
 
 
 class LedgerOrchestrationTests(unittest.IsolatedAsyncioTestCase):

@@ -183,7 +183,7 @@ and stays the source of truth, but each model sees a compact **ledger** of earli
 |---|---|
 | Executor | Each step's outcome, the state it left on the target, and the facts it recorded. For the steps it depends on (directly or indirectly), cited evidence up to 2,000 characters each, plus their last three observations shortened to 240 characters. For other steps, cited evidence shortened to 240 characters. Steps that did not complete also show their last three observations. |
 | Planner | Outcome, state, facts and brief cited evidence for every step. |
-| Assessor | Full observations for steps in the current plan, which it may cite. Earlier steps are compact. |
+| Assessor | Full observations for steps in the current plan, which it may cite. Earlier steps are compact. When the planner model's `context_window` is configured and the full request would exceed it, observation payloads are shortened progressively (uncited first) while every observation ID remains citable; a provider context-size rejection retries once at minimal detail. |
 
 When an executor finishes a step it records a short **state** (what it left on the
 target) and **facts** (exact values later steps need, citing observations). Later steps

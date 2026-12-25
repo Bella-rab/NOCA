@@ -113,7 +113,7 @@ Supported roles are `default`, `planner`, `computer_use`, `browser_use`, `termin
 | `constrained_planner_schema`, `repair_json_arguments` | Optional booleans to constrain proposed steps and decode JSON strings in fields that require arrays or objects |
 | `parallel_tool_calls`, `force_tool_calls` | Optional booleans controlling parallel calls and required tool choice |
 | `api_key`, `ca_file` | Optional authentication and CA trust for this connection |
-| `max_output_tokens`, `context_window` | Optional positive limits; context must exceed output tokens when both are set |
+| `max_output_tokens`, `context_window` | Optional positive limits; context must exceed output tokens when both are set. `context_window` bounds executor compaction and sizes the completion assessment (see [Context compaction](/docs/how-it-works/agent/context-compaction)). |
 | `temperature` | Optional value from 0 to 2 |
 | `reasoning_effort` | Optional nonblank provider-compatible value |
 

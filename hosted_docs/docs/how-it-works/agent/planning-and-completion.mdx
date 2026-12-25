@@ -21,7 +21,7 @@ Steps do not receive each other's raw tool output. The store keeps every observa
 | --- | --- |
 | Executor | Each step's outcome, the state it left on the target, and the facts it recorded. For the steps it depends on, directly or indirectly, cited evidence up to 2,000 characters each, plus their last three observations shortened to 240 characters. For other steps, cited evidence shortened to 240 characters. Steps that did not complete also show their last three observations. |
 | Planner | Outcome, state, facts, and brief cited evidence for every step. |
-| Assessor | Full observations for steps in the current plan, which it may cite. Earlier steps are compact. |
+| Assessor | Full observations for steps in the current plan, which it may cite. Earlier steps are compact. If the full current-plan observations exceed the planner model's configured `context_window`, payloads are shortened in stages (uncited observations first) while every observation ID stays citable. |
 
 When an executor finishes a step it records a short **state** (what it left on the target) and **facts** (exact values later steps need, citing observations). Later steps can read full observations with the read-only `step_details` tool, in pages of 6,000 characters. What that tool returns is history: a step cannot cite it as its own evidence.
 

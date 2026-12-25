@@ -1036,6 +1036,36 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
             "evidence": [{"step_id": "a", "observation_id": "additional-observation"}]}]})
         self.assertEqual(completion_errors(assessment, ["Build and verify"], {"a": result}), [])
 
+    async def test_long_task_assessment_fits_configured_context_window(self):
+        long_output = "y" * 20000
+
+        async def service(request):
+            return httpx2.Response(200, json={"success": True, "return_code": 0, "output": long_output})
+        await self.clients.aclose()
+        self.clients = ServiceClients(self.settings, transport=httpx2.MockTransport(service))
+        self.addAsyncCleanup(self.clients.aclose)
+        self.settings.models["default"].context_window = 8192
+        self.settings.models["default"].max_output_tokens = 2048
+        assessed = []
+        planning = self.planning
+
+        async def spying(messages, info):
+            if not any(t.name == "propose_plan" for t in info.output_tools):
+                assessed.append(json.loads(next(p.content for m in messages for p in m.parts
+                                                if isinstance(p, UserPromptPart)))["context"])
+            return await planning(messages, info)
+        self.planning = spying
+        final = await self.run_task()
+        self.assertEqual(final["status"], "succeeded", final["final"])
+        full = {entry["step_id"]: entry for entry in assessed[-1]["results"]}
+        self.assertNotIn(long_output, json.dumps(full))
+        self.assertIn("observations were shortened", assessed[-1]["results_note"])
+        events = [event["data"] for event in self.store.events("t")
+                  if event["data"].get("event") == "assessment_context_reduced"]
+        self.assertTrue(events)
+        self.assertEqual(events[-1]["phase"], "assessment")
+        self.assertEqual(events[-1]["context_window"], 8192)
+
     async def test_assessor_gets_cited_and_final_screenshots_of_current_plan_steps(self):
         from types import SimpleNamespace
         from noca_agent.planner import Plan, _prompt

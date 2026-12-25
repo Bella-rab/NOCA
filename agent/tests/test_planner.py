@@ -17,12 +17,14 @@ import httpx2
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
-from pydantic_ai.messages import ModelResponse, ToolCallPart, RetryPromptPart
+from pydantic_ai.messages import ModelResponse, ToolCallPart, RetryPromptPart, UserPromptPart
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai import RunUsage
 
 from noca_agent.config import load_settings
+from noca_agent.executor import ExecutionResult, Observation, StepOutput, configured_model
+from noca_agent.ledger import MAX_COMPACT_LEVEL, ledger
 from noca_agent.planner import repair_plan_arguments, Plan, create_plan, assess_task
-from noca_agent.executor import configured_model
 from noca_agent.skill_library import MAX_ASSIGNED, SKILLS_DIR_ENV, load_library
 from test_config import VALID
 
@@ -30,6 +32,37 @@ from test_config import VALID
 def step(identifier, dependencies=(), profile="terminal_use"):
     return {"id": identifier, "description": f"Perform and verify {identifier}",
             "profile": profile, "dependencies": list(dependencies), "reuse": False}
+
+
+def long_assessment_context(steps=8, observations=13, chars=2000):
+    """The issue #161 fixture: full observations far above a 65,536-token window."""
+    page = ("[12]<a href=/item> Example link text </a>\n" * 100)[:chars]
+    results = []
+    for s in range(steps):
+        observed = [Observation(f"o{s}-{n}", "browser", f"c{s}-{n}",
+                                {"result": {"interactive_elements": page}},
+                                arguments={"command": "state"})
+                    for n in range(observations)]
+        output = StepOutput(status="completed", conclusion="done", evidence=[f"o{s}-{observations - 1}"])
+        results.append(ExecutionResult(f"s{s}", "browser_use", "completed", output, None, [], RunUsage(),
+                                       1, observed))
+    definitions = {r.step_id: {"description": "example"} for r in results}
+    context = {"results": ledger(results, definitions, full=set(definitions)),
+               "results_note": "ledger", "requirements": [{"requirement_id": "r1", "text": "Verify"}]}
+    return context, results
+
+
+def assessment_for(context):
+    evidence = [{"step_id": r["step_id"], "observation_id": r["output"]["evidence"][0]}
+                for r in context["results"]]
+    return {"conclusion": "Verified", "requirements": [{
+        "requirement_id": "r1", "status": "satisfied", "reason": "Observed", "evidence": evidence}]}
+
+
+def prompt_context(messages):
+    prompt = next(p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart))
+    text = next(item for item in prompt if isinstance(item, str)) if isinstance(prompt, list) else prompt
+    return json.loads(text)["context"]
 
 
 class PlanValidationTests(unittest.TestCase):
@@ -516,6 +549,180 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.model_requests, 2)
         self.assertEqual(result.output.requirements[0].evidence[0].observation_id, "obs-1")
+
+    async def test_assessment_context_is_reduced_to_fit_the_configured_window(self):
+        self.settings.models["default"].context_window = 65536
+        self.settings.models["default"].max_output_tokens = 8192
+        context, results = long_assessment_context()
+        self.assertGreater(len(json.dumps(context)), 200_000)
+        seen, events = [], []
+
+        def model(messages, info):
+            sent = prompt_context(messages)
+            seen.append(sent)
+            return ModelResponse(parts=[ToolCallPart("assess", assessment_for(context))])
+
+        result = await assess_task("Verify", settings=self.settings, request_budget=3, context=context,
+                                   model=FunctionModel(model), audit=events.append)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.model_requests, 1)
+        self.assertEqual(len(seen), 1)
+        # Every observation stays citable, cited evidence retains some detail, and uncited payloads shrink.
+        sent_results = {entry["step_id"]: entry for entry in seen[0]["results"]}
+        self.assertEqual(len(sent_results), len(results))
+        for entry in sent_results.values():
+            self.assertEqual(len(entry["observations"]), 13)
+        self.assertNotEqual(seen[0]["results"][0]["observations"][0]["result"],
+                            context["results"][0]["observations"][0]["result"])
+        self.assertIn("observations were shortened", seen[0]["results_note"].lower())
+        # The estimate includes the shortened ledger and fits the usable window.
+        reduced = [e for e in events if e["event"] == "assessment_context_reduced"]
+        self.assertEqual(len(reduced), 1)
+        self.assertEqual(reduced[0]["reason"], "context_window")
+        self.assertEqual((reduced[0]["context_window"], reduced[0]["input_budget"]), (65536, 57344))
+        self.assertGreater(reduced[0]["estimated_tokens_before"], 57344)
+        self.assertLessEqual(reduced[0]["estimated_tokens_after"], 57344)
+        self.assertLess(reduced[0]["estimated_tokens_after"], reduced[0]["estimated_tokens_before"])
+
+    async def test_assessment_keeps_full_observations_when_they_fit_the_window(self):
+        self.settings.models["default"].context_window = 65536
+        self.settings.models["default"].max_output_tokens = 8192
+        context, _ = long_assessment_context(steps=2, observations=3, chars=400)
+        seen, events = [], []
+
+        def model(messages, info):
+            seen.append(prompt_context(messages))
+            return ModelResponse(parts=[ToolCallPart("assess", assessment_for(context))])
+
+        result = await assess_task("Verify", settings=self.settings, request_budget=3, context=context,
+                                   model=FunctionModel(model), audit=events.append)
+        self.assertIsNone(result.error)
+        self.assertEqual(seen, [context])
+        self.assertFalse([e for e in events if e["event"] == "assessment_context_reduced"])
+
+    async def test_assessment_reduces_once_when_the_provider_rejects_context_size(self):
+        context, results = long_assessment_context(steps=2, observations=3, chars=50)
+        seen = []
+
+        def model(messages, info):
+            seen.append(prompt_context(messages))
+            if len(seen) == 1:
+                raise ModelHTTPError(400, "test-model", {
+                    "error": {"message": "This model's maximum context length is 65536 tokens."}})
+            return ModelResponse(parts=[ToolCallPart("assess", assessment_for(context))])
+
+        events = []
+        result = await assess_task("Verify", settings=self.settings, request_budget=3, context=context,
+                                   model=FunctionModel(model), audit=events.append)
+        self.assertIsNone(result.error, result.error)
+        self.assertEqual(result.model_requests, 2)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], context)
+        reduced = [e for e in events if e["event"] == "assessment_context_reduced"]
+        self.assertEqual(len(reduced), 1)
+        self.assertEqual((reduced[0]["reason"], reduced[0]["status_code"], reduced[0]["level"]),
+                         ("provider_rejection", 400, MAX_COMPACT_LEVEL))
+        self.assertLess(reduced[0]["estimated_tokens_after"], reduced[0]["estimated_tokens_before"])
+        self.assertEqual([o["id"] for o in seen[1]["results"][0]["observations"]],
+                         [o["id"] for o in context["results"][0]["observations"]])
+
+    async def test_assessment_context_rejection_retries_only_once(self):
+        context, _ = long_assessment_context(steps=2, observations=3, chars=50)
+        calls = []
+
+        def model(messages, info):
+            calls.append(prompt_context(messages))
+            raise ModelHTTPError(413, "test-model", "Payload Too Large")
+
+        events = []
+        result = await assess_task("Verify", settings=self.settings, request_budget=5, context=context,
+                                   model=FunctionModel(model), audit=events.append)
+        self.assertEqual(result.error, "model_http_413")
+        self.assertEqual(result.model_requests, 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len([e for e in events if e["event"] == "assessment_context_reduced"]), 1)
+
+    async def test_assessment_does_not_retry_unrelated_model_400(self):
+        context, _ = long_assessment_context(steps=2, observations=3, chars=50)
+        calls = []
+
+        def model(messages, info):
+            calls.append(1)
+            raise ModelHTTPError(400, "test-model", {"error": {"message": "invalid model name"}})
+
+        events = []
+        result = await assess_task("Verify", settings=self.settings, request_budget=5, context=context,
+                                   model=FunctionModel(model), audit=events.append)
+        self.assertEqual(result.error, "model_http_400")
+        self.assertEqual(result.model_requests, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse([e for e in events if e["event"] == "assessment_context_reduced"])
+
+    async def test_assessment_counts_attached_images_in_the_context_budget(self):
+        from pydantic_ai import BinaryContent
+
+        self.settings.models["default"].context_window = 16384
+        self.settings.models["default"].max_output_tokens = 4096
+        context, _ = long_assessment_context(steps=1, observations=3, chars=2000)
+        shots = []
+        for index in range(4):
+            path = Path(self.temp.name) / f"shot{index}.png"
+            path.write_bytes(b"png")
+            shots.append((f"s0/o{index}", str(path), "image/png"))
+        seen, events = [], []
+
+        def model(messages, info):
+            parts = [part for message in messages for part in message.parts]
+            seen.append((prompt_context(messages), [item for part in parts
+                                                    if isinstance(getattr(part, "content", None), list)
+                                                    for item in part.content
+                                                    if isinstance(item, BinaryContent)]))
+            return ModelResponse(parts=[ToolCallPart("assess", assessment_for(context))])
+
+        result = await assess_task("Verify", settings=self.settings, request_budget=3, context=context,
+                                   model=FunctionModel(model), images=shots, audit=events.append)
+        self.assertIsNone(result.error)
+        self.assertEqual(len(seen), 1)
+        sent, images = seen[0]
+        self.assertEqual(len(images), 4)
+        self.assertEqual([image.data for image in images], [b"png"] * 4)
+        reduced = [e for e in events if e["event"] == "assessment_context_reduced"]
+        self.assertEqual(len(reduced), 1)
+        self.assertEqual(reduced[0]["level"], MAX_COMPACT_LEVEL)
+        self.assertGreater(reduced[0]["estimated_tokens_after"], 4 * 4096)
+
+    async def test_planner_and_assessment_prompts_keep_non_ascii_text_unescaped(self):
+        context, _ = long_assessment_context(steps=1, observations=1, chars=20)
+        context["query_note"] = "café 验证"
+        prompts = []
+
+        def model(messages, info):
+            prompts.append(next(p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)))
+            return ModelResponse(parts=[ToolCallPart("assess", assessment_for(context))])
+
+        result = await assess_task("Verify café 验证", settings=self.settings, request_budget=1,
+                                   context=context, model=FunctionModel(model))
+        self.assertIsNone(result.error)
+        self.assertIn("café 验证", prompts[0])
+        self.assertNotIn("\\u", prompts[0])
+
+    async def test_context_size_errors_cover_provider_wording_but_not_other_400s(self):
+        from noca_agent.planner import _context_size_error
+        cases = (
+            (413, "", True),
+            (400, "This model's maximum context length is 65536 tokens.", True),
+            (400, "input length and max_tokens exceed context limit: 188240 + 21333 > 200000", True),
+            (400, "prompt is too long: 209999 tokens > 200000 maximum", True),
+            (400, {"error": {"message": "The input token count exceeds the maximum number of tokens allowed."}}, True),
+            (400, "invalid model name", False),
+            (400, "max_tokens: Field required", False),
+            (401, "context length exceeded", False),
+            (422, "unprocessable entity", False),
+            (503, "context length exceeded", False),
+        )
+        for status, body, expected in cases:
+            with self.subTest(status=status, body=body):
+                self.assertEqual(_context_size_error(ModelHTTPError(status, "test-model", body)), expected)
 
     async def test_zero_budget_does_not_construct_provider_or_call_model(self):
         with patch("noca_agent.planner.configured_model") as configured:

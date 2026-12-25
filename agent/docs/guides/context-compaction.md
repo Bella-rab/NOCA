@@ -30,8 +30,13 @@ task → normal turns accumulate → history reaches the threshold
 - The agent archives the history in the task's artifact directory before replacing
   older exchanges with a summary. It omits the configured reasoning effort on summary
   calls to leave room for the handoff.
-- Compaction affects only the **executor's** history. The planner and the completion
-  assessor are not compacted.
+- Compaction affects only the **executor's** history: the planner and the completion
+  assessor are not summarized. The assessor does size its request against the planner
+  model's `context_window`: when the full current-plan observations would not fit,
+  observation payloads are shortened in stages (uncited observations first), while
+  every observation ID stays available for citation. If the provider still rejects
+  the request as too large, the assessment is retried once with minimal detail. The
+  stored observations are never changed.
 
 ### What the handoff contains
 

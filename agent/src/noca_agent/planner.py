@@ -22,6 +22,7 @@ from pydantic_ai.models import Model
 
 from .audit import AuditHooks, ModelRetryPolicy
 from .config import ConfigurationError, Settings
+from .ledger import MAX_COMPACT_LEVEL, compact_ledger
 from .mcp import server_summary
 from .executor import Profile, configured_model, output_truncated
 from .skill_library import MAX_ASSIGNED, check_assignment, load_library
@@ -229,6 +230,7 @@ class _PlanningRequests(AuditHooks):
         self.requests = 0
         self.on_request = on_request
         self.rejection = None
+        self.pending_context_event = None
 
     async def prepare_output_tools(self, ctx, tool_defs):
         if self.plan_settings is None:
@@ -248,7 +250,11 @@ class _PlanningRequests(AuditHooks):
     async def before_model_request(self, ctx, request_context):
         self.reserve_retry()
         self.rejection = None
-        return await super().before_model_request(ctx, request_context)
+        request_context = await super().before_model_request(ctx, request_context)
+        if self.pending_context_event is not None:
+            event, self.pending_context_event = self.pending_context_event, None
+            self.emit("assessment_context_reduced", **event)
+        return request_context
 
     async def before_output_validate(self, ctx, *, output_context, output):
         self.rejection = None
@@ -386,14 +392,192 @@ async def create_plan(
     )
 
 
+# Assessment requests are sized with the same heuristic as context compaction:
+# a conservative three bytes per token for JSON text and 4,096 tokens per image.
+ASSESSMENT_IMAGE_TOKENS = 4096
+ASSESSMENT_FRAMING_TOKENS = 512
+
+_CONTEXT_SIZE_ERROR = re.compile(
+    r"context[_ ]?length|context[_ ]?(?:window|size|limit)|maximum context|prompt (?:is )?too long|"
+    r"input (?:is )?too long|too many tokens|token limit (?:was )?exceeded|exceeds? (?:the )?token limit|"
+    r"maximum number of tokens|request (?:entity )?too large|payload too large",
+    re.I,
+)
+
+
+def _json_token_estimate(value) -> int:
+    return (len(json.dumps(value, ensure_ascii=False).encode("utf-8")) + 2) // 3
+
+
+def _prompt_text(query: str, context: dict) -> str:
+    return json.dumps({"query": query, "context": context}, ensure_ascii=False)
+
+
+def _image_attachment_count(images) -> int:
+    count = 0
+    for _label, path, *media_types in images:
+        media_type = media_types[0] if media_types else mimetypes.guess_type(path)[0]
+        if not media_type or not media_type.startswith("image/"):
+            continue
+        try:
+            if Path(path).is_file():
+                count += 1
+        except OSError:
+            continue
+    return count
+
+
+def _assessment_overhead(settings: Settings, output_types, instructions: str) -> int:
+    tools = []
+    for tool in output_types:
+        output = getattr(tool, "output", None)
+        tools.append({
+            "name": getattr(tool, "name", None),
+            "description": getattr(tool, "description", None) or "",
+            "parameters": output.model_json_schema() if hasattr(output, "model_json_schema") else None,
+        })
+    fixed = instructions + f"\nUse at most {settings.limits.max_steps} steps." + server_summary(settings)
+    return _json_token_estimate({"instructions": fixed, "tools": tools}) + ASSESSMENT_FRAMING_TOKENS
+
+
+def _assessment_estimate(query: str, context: dict, image_tokens: int = 0,
+                         overhead: int = 0) -> int:
+    return _json_token_estimate(_prompt_text(query, context)) + image_tokens + overhead
+
+
+def _assessment_window(settings: Settings) -> tuple[int, int] | None:
+    """Configured context window and the input budget left after reserving output."""
+    try:
+        model = settings.model_for("planner")
+    except ConfigurationError:
+        return None
+    if model.context_window is None:
+        return None
+    usable = model.context_window - (model.max_output_tokens or 4096)
+    return (model.context_window, usable) if usable > 0 else None
+
+
+def _error_body_text(body) -> str:
+    if body is None:
+        return ""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", "replace")
+    if isinstance(body, str):
+        text = body
+    else:
+        try:
+            text = json.dumps(body, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(body)
+    return text[:8192].lower()
+
+
+def _context_size_error(error: ModelHTTPError) -> bool:
+    """Recognize provider context-window or payload-size rejections, never other 400s."""
+    if error.status_code == 413:
+        return True
+    if error.status_code != 400:
+        return False
+    return bool(_CONTEXT_SIZE_ERROR.search(_error_body_text(error.body)))
+
+
+@dataclass(frozen=True)
+class _ContextReduction:
+    level: int
+    estimated_tokens_before: int
+    estimated_tokens_after: int
+    context_window: int | None
+    input_budget: int | None
+    status_code: int | None = None
+
+
+CONTEXT_REDUCED_NOTE = (
+    "Assessment observations were shortened to fit the model's context window. Details omitted "
+    "from this view remain recorded on the host; do not infer unseen content, and report a "
+    "requirement unknown or unmet when the remaining detail is insufficient.")
+
+
+class _AssessmentContextBudget:
+    """Size an assessment request against the planner model's context window.
+
+    The estimate uses the same conservative bytes-per-token heuristic as executor
+    compaction. Full observations are kept whenever they fit; otherwise they are
+    shortened progressively, starting with observations a step did not cite.
+    """
+
+    def __init__(self, query, context, images, settings, output_types, instructions):
+        self.query = query
+        self.full_context = context
+        self.context = context
+        self.image_tokens = _image_attachment_count(images) * ASSESSMENT_IMAGE_TOKENS
+        self.overhead = _assessment_overhead(settings, output_types, instructions)
+        window = _assessment_window(settings)
+        self.context_window, self.input_budget = window if window else (None, None)
+        self.level = 0
+
+    def estimate(self, context: dict) -> int:
+        return _assessment_estimate(self.query, context, self.image_tokens, self.overhead)
+
+    def _candidate(self, level: int) -> dict | None:
+        results = self.full_context.get("results")
+        if not isinstance(results, list):
+            return None
+        note = self.full_context.get("results_note")
+        return {**self.full_context, "results": compact_ledger(results, level),
+                "results_note": f"{note} {CONTEXT_REDUCED_NOTE}" if note else CONTEXT_REDUCED_NOTE}
+
+    def fit(self) -> _ContextReduction | None:
+        if self.input_budget is None:
+            return None
+        before = self.estimate(self.full_context)
+        if before <= self.input_budget:
+            return None
+        chosen = None
+        for level in range(1, MAX_COMPACT_LEVEL + 1):
+            candidate = self._candidate(level)
+            if candidate is None:
+                return None
+            chosen = (level, candidate, self.estimate(candidate))
+            if chosen[2] <= self.input_budget:
+                break
+        assert chosen is not None
+        level, context, after = chosen
+        if after >= before:
+            return None
+        self.level, self.context = level, context
+        return _ContextReduction(level, before, after, self.context_window, self.input_budget)
+
+    def reduce(self, error: ModelHTTPError) -> _ContextReduction | None:
+        if not _context_size_error(error) or self.level >= MAX_COMPACT_LEVEL:
+            return None
+        candidate = self._candidate(MAX_COMPACT_LEVEL)
+        if candidate is None:
+            return None
+        before, after = self.estimate(self.context), self.estimate(candidate)
+        if after >= before:
+            return None
+        self.level, self.context = MAX_COMPACT_LEVEL, candidate
+        return _ContextReduction(MAX_COMPACT_LEVEL, before, after, self.context_window,
+                                 self.input_budget, error.status_code)
+
+
+def _reduction_event(reduced: _ContextReduction, reason: str) -> dict:
+    event = {"reason": reason, "level": reduced.level,
+             "estimated_tokens_before": reduced.estimated_tokens_before,
+             "estimated_tokens_after": reduced.estimated_tokens_after,
+             "context_window": reduced.context_window, "input_budget": reduced.input_budget}
+    if reduced.status_code is not None:
+        event["status_code"] = reduced.status_code
+    return event
+
+
 async def assess_task(query: str, *, settings: Settings, request_budget: int | None,
                       context: dict, model: Model | None = None, on_request=None, audit=None,
                       images=()) -> PlanningResult:
     """images: (label, path, media_type) evidence, or legacy (label, path) pairs."""
-    return await _propose(
-        query, settings=settings, request_budget=request_budget, model=model,
-        output_types=[ToolOutput(Assessment, name="assess"), ToolOutput(Clarification, name="clarify")],
-        instructions="""Assess the original user objective, every constraint and later update
+    images = tuple(images)
+    output_types = [ToolOutput(Assessment, name="assess"), ToolOutput(Clarification, name="clarify")]
+    instructions = """Assess the original user objective, every constraint and later update
 against the supplied results. Do not equate finished steps with task success.
 Check that the chosen targets and changes match the original request, not merely
 the plan's interpretation. A step's conclusion is a claim to assess against its
@@ -460,14 +644,20 @@ is the one the user described; every item in the result meets the request's
 condition; and nothing that should have stayed as it was was changed. A requirement
 that fails any of these checks is unmet; cite the observation that shows it.
 You cannot execute tools or declare the task successful. Ask a concrete question
-only when an answer is needed to resolve ambiguity.""",
-        context=context, on_request=on_request, audit=audit, images=images,
+only when an answer is needed to resolve ambiguity."""
+    budget = _AssessmentContextBudget(query, context, images, settings, output_types, instructions)
+    reduced = budget.fit()
+    return await _propose(
+        query, settings=settings, request_budget=request_budget, model=model,
+        output_types=output_types, instructions=instructions,
+        context=budget.context, on_request=on_request, audit=audit, images=images,
+        context_budget=budget, initial_reduction=reduced,
     )
 
 
 def _prompt(query, context, images=()):
     """The JSON request, followed by labelled images with their saved media types."""
-    text = json.dumps({"query": query, "context": context})
+    text = _prompt_text(query, context)
     attached = []
     for label, path, *media_types in images:
         # Accept the older (label, path) form for callers retaining PNG evidence.
@@ -492,7 +682,7 @@ TRUNCATION_RETRY_EFFORTS = {"max": ("xhigh", "high"), "xhigh": ("high",)}
 
 
 async def _propose(query, *, settings, request_budget, model, output_types, instructions, context, review=None,
-                   on_request=None, audit=None, images=()):
+                   on_request=None, audit=None, images=(), context_budget=None, initial_reduction=None):
     if not query.strip() or (request_budget is not None and (type(request_budget) is not int or request_budget < 0)):
         raise ValueError("A nonblank query and nonnegative integer budget or None are required")
     limit = min((n for n in (request_budget, settings.limits.max_model_requests) if n is not None), default=None)
@@ -500,6 +690,8 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
         return PlanningResult(None, "model_request_budget_exhausted", 0)
     hooks = _PlanningRequests(limit, on_request, audit, ModelRetryPolicy.from_limits(settings.limits),
                               settings=settings, context=context)
+    if initial_reduction is not None:
+        hooks.pending_context_event = _reduction_event(initial_reduction, "context_window")
 
     async def run(selected: Model, note: str = "", effort: str | None = None) -> PlanningResult:
         agent = Agent(
@@ -518,8 +710,23 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
                     hooks.rejection = reason
                     raise ModelRetry(f"Plan rejected ({reason}): {PLAN_CORRECTIONS.get(reason, 'revise the plan.')}")
                 return output
-        result = await agent.run(_prompt(query, context, images), usage_limits=UsageLimits(request_limit=limit),
-                                 model_settings={"openai_reasoning_effort": effort} if effort else None)
+        run_args = {"usage_limits": UsageLimits(request_limit=limit)}
+        if effort:
+            run_args["model_settings"] = {"openai_reasoning_effort": effort}
+        # An over-budget context the pre-send estimate missed is retried once with
+        # the least-detail ledger. Only explicit context/size rejections qualify.
+        for retry in range(2):
+            active_context = context_budget.context if context_budget is not None else context
+            try:
+                result = await agent.run(_prompt(query, active_context, images), **run_args)
+                break
+            except ModelHTTPError as exc:
+                if retry or context_budget is None:
+                    raise
+                reduced = context_budget.reduce(exc)
+                if reduced is None:
+                    raise
+                hooks.emit("assessment_context_reduced", **_reduction_event(reduced, "provider_rejection"))
         if isinstance(result.output, Plan) and len(result.output.steps) > settings.limits.max_steps:
             return PlanningResult(None, "plan_step_limit_exceeded", hooks.requests)
         return PlanningResult(result.output, None, hooks.requests)

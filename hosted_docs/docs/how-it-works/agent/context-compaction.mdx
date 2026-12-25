@@ -19,7 +19,7 @@ task -> normal turns accumulate -> history reaches the threshold
 - Summaries only replace complete exchanges (a tool call together with its result). If a tool call is still pending, the summary waits.
 - The original task text and latest exchange stay intact.
 - The agent archives the history before replacing older exchanges with a summary. Summary requests omit the configured reasoning effort to leave room for the handoff.
-- Compaction affects only the **executor's** history. The planner and the completion assessor are not compacted.
+- Compaction affects only the **executor's** history: the planner is not summarized, and the completion assessor is not summarized into a handoff. The assessor does size its request against the planner model's `context_window`: when full current-plan observations would not fit, observation payloads are shortened in stages (uncited observations first) while every observation ID stays citable, and a provider context-size rejection retries once at minimal detail. Stored observations are never changed.
 
 The handoff has five sections: objective and constraints, verified progress with the observation IDs that support it, working state, unresolved details such as exact values and conflicting evidence, and remaining work including approaches that failed. The model is told to describe the older history only and to keep uncertainty marked. If later exchanges show something different, the later exchanges win. A summary is selective, which is why the archives exist.
 

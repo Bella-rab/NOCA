@@ -17,6 +17,7 @@ import json
 BRIEF = 240       # Characters kept from an observation that is not evidence.
 EVIDENCE = 2000   # Characters kept from cited evidence of a dependency step.
 TAIL = 3          # Latest observations shown for dependencies and unfinished steps.
+MAX_COMPACT_LEVEL = 4  # Last compact_ledger level; also the assessor's least detail.
 
 NOTE = ("Results are a compact ledger of earlier steps: outcome, state left, recorded facts and "
         "evidence. Long observation payloads are shortened and others omitted; nothing is lost. "
@@ -86,6 +87,61 @@ def ledger(results, steps: dict[str, dict], *, dependency=(), full=()) -> list[d
     return [record(r, steps.get(r.step_id), "full" if r.step_id in full
                    else "dependency" if r.step_id in dependency else "summary")
             for r in results]
+
+
+def _shorten(observation: dict, limit: int) -> dict:
+    shortened = dict(observation)
+    for field, field_limit in (("result", limit), ("arguments", 200)):
+        value = observation.get(field)
+        if value is None:
+            continue
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        if len(text) > field_limit:
+            shortened[field] = text[:field_limit] + f"... [{len(text) - field_limit} more characters]"
+    return shortened
+
+
+def compact_ledger(entries: list[dict], level: int) -> list[dict]:
+    """Progressively shorten full assessment observations to fit a token budget.
+
+    Level 0 leaves full observations untouched. Level 1 shortens observations a
+    step did not cite while keeping its cited evidence intact. Level 2 shortens
+    cited evidence to EVIDENCE and the rest to BRIEF. Level 3 shortens every
+    observation to BRIEF. Level 4 keeps every observation ID (so the assessor can
+    still cite it), cited evidence briefly, and every other observation as only
+    its ID and tool name. Inputs are never modified.
+    """
+    if level <= 0:
+        return entries
+    compacted = []
+    for original in entries:
+        entry = dict(original)
+        observations = entry.get("observations")
+        if not isinstance(observations, list) or any(not isinstance(o, dict) for o in observations):
+            compacted.append(entry)
+            continue
+        output = entry.get("output") or {}
+        cited = set(output.get("evidence") or ())
+        if level == 1:
+            entry["observations"] = [
+                observation if observation.get("id") in cited else _shorten(observation, BRIEF)
+                for observation in observations
+            ]
+        elif level == 2:
+            entry["observations"] = [
+                _shorten(observation, EVIDENCE if observation.get("id") in cited else BRIEF)
+                for observation in observations
+            ]
+        elif level == 3:
+            entry["observations"] = [_shorten(observation, BRIEF) for observation in observations]
+        else:
+            entry["observations"] = [
+                _shorten(observation, BRIEF) if observation.get("id") in cited
+                else {"id": observation.get("id"), "tool": observation.get("tool")}
+                for observation in observations
+            ]
+        compacted.append(entry)
+    return compacted
 
 
 def step_details(results: dict, step_id: str, observation_id: str | None = None, offset: int = 0) -> dict:
