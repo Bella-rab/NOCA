@@ -102,6 +102,17 @@ exchange and asks for a shorter response. A truncated plan gets a brevity remind
 For `max` or `xhigh` reasoning effort the planner also tries lower effort levels.
 These recovery calls are separate from provider retries and use the task's request budget.
 
+### Assessment context limits
+
+When the planner model has a configured `context_window` and the full assessment
+request would exceed the usable input budget, observation payloads are shortened in
+stages before the request is sent (uncited observations first), while every
+observation ID stays citable. Each reduction records an `assessment_context_reduced`
+event with the reason, level, and estimated tokens before and after. If the provider
+still rejects the request with a context-size or payload-size error, the assessment is
+retried once with the least-detail ledger; unrelated 400 responses are not retried.
+Stored observations are never changed.
+
 ### Tools
 
 Tool failures are handled by what the tool could have changed.

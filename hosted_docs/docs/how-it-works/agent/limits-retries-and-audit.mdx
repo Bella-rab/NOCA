@@ -29,6 +29,10 @@ Errors produce a `model_error` event before `model_retry`. For filtered response
 
 If the output limit cuts off a tool call or leaves the executor without an answer, it can continue the step up to twice with a request for a shorter response. For truncated plans, the planner asks for brevity and tries lower effort levels when configured for `max` or `xhigh`. These calls use the task's request budget separately from provider retries.
 
+### Assessment context limits
+
+When the planner model has a configured `context_window` and the full assessment request would exceed the usable input budget, observation payloads are shortened in stages before the request is sent (uncited observations first), while every observation ID stays citable. Each reduction records an `assessment_context_reduced` event with the reason, level, and estimated tokens before and after. If the provider still rejects the request with a context-size or payload-size error, the assessment is retried once with the least-detail ledger; unrelated 400 responses are not retried. Stored observations are never changed.
+
 ### Tools
 
 Tool failures are handled by what the tool could have changed:
